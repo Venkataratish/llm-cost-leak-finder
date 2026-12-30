@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Cost Leak Finder - Venkata Ratish</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #061830; color: #eef4fb; }
+  main { max-width: 760px; margin: 0 auto; padding: 28px 18px 48px; }
+  h1 { font-size: 30px; margin: 0 0 6px; }
+  .eyebrow { color: #ff961e; font-weight: 700; letter-spacing: .08em; font-size: 13px; }
+  p { line-height: 1.55; color: #b9cbe0; }
+  .card { background: #0a2244; border: 1px solid #173d70; border-radius: 14px; padding: 18px; margin: 16px 0; }
+  label { display: block; font-weight: 700; margin: 14px 0 6px; }
+  input[type=range] { width: 100%; }
+  button { background: #ff961e; color: #14100a; border: 0; border-radius: 999px;
+    padding: 12px 26px; font-weight: 800; font-size: 16px; cursor: pointer; margin-top: 18px; }
+  .total { font-size: 22px; font-weight: 800; margin: 18px 0 4px; }
+  .total span { color: #ffb15e; }
+  .finding { border-top: 1px solid #173d70; padding: 10px 0; line-height: 1.5; }
+  .finding b { color: #ffb15e; }
+  .small { font-size: 14px; color: #8fa9c4; }
+  a { color: #ff961e; }
+</style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">LLM COSTS &bull; PYTHON &bull; LIVE DEMO</div>
+  <h1>LLM Cost Leak Finder</h1>
+  <p>LLM bills grow for boring reasons. The same call sent again.
+  A retry that keeps retrying. A very long prompt where a short
+  one would do. I built a small scanner that flags those four
+  patterns in a usage log.</p>
+  <p>The log below is fictional and the prices are sample prices
+  I made up. Move the prompt limit and scan again to see how
+  much the estimate depends on one number.</p>
+
+  <div class="card">
+    <label for="limit">Oversized prompt limit: <span id="limitVal">8,000</span> tokens</label>
+    <input type="range" id="limit" min="2000" max="30000" step="1000" value="8000">
+    <button id="run">Scan the sample log</button>
+    <div id="report"></div>
+  </div>
+
+  <p>Honest v1: sample prices, plain rules, no provider connection.
+  A duplicate may be on purpose, and a small model may not be
+  good enough. A person should check before changing anything.</p>
+  <p><a href="https://github.com/Venkataratish/llm-cost-leak-finder">See the code on GitHub</a>
+  &middot; <a href="https://venkataratish.github.io/">My portfolio</a></p>
+</main>
+
+<script>
+// Same checks as the Python version, same sample prices.
+const PRICES = {
+  "large-model": { input: 0.010, output: 0.030 },
+  "small-model": { input: 0.001, output: 0.002 }
+};
+const ROWS = [
+  {id:"call-01",request_id:"req-1",feature:"support summary",model:"large-model",prompt_hash:"hash-a",prompt_tokens:1200,output_tokens:300,status:"success"},
+  {id:"call-02",request_id:"req-2",feature:"support summary",model:"large-model",prompt_hash:"hash-a",prompt_tokens:1200,output_tokens:300,status:"success"},
+  {id:"call-03",request_id:"req-3",feature:"support summary",model:"large-model",prompt_hash:"hash-a",prompt_tokens:1200,output_tokens:300,status:"success"},
+  {id:"call-04",request_id:"req-4",feature:"invoice read",model:"small-model",prompt_hash:"hash-b",prompt_tokens:900,output_tokens:200,status:"error"},
+  {id:"call-05",request_id:"req-4",feature:"invoice read",model:"small-model",prompt_hash:"hash-b",prompt_tokens:900,output_tokens:0,status:"error"},
+  {id:"call-06",request_id:"req-4",feature:"invoice read",model:"small-model",prompt_hash:"hash-b",prompt_tokens:900,output_tokens:0,status:"error"},
+  {id:"call-07",request_id:"req-4",feature:"invoice read",model:"small-model",prompt_hash:"hash-b",prompt_tokens:900,output_tokens:0,status:"error"},
+  {id:"call-08",request_id:"req-5",feature:"chat history",model:"large-model",prompt_hash:"hash-c",prompt_tokens:24000,output_tokens:500,status:"success"},
+  {id:"call-09",request_id:"req-6",feature:"tag a ticket",model:"large-model",prompt_hash:"hash-d",prompt_tokens:180,output_tokens:20,status:"success"},
+  {id:"call-10",request_id:"req-7",feature:"tag a ticket",model:"large-model",prompt_hash:"hash-e",prompt_tokens:220,output_tokens:25,status:"success"},
+  {id:"call-11",request_id:"req-8",feature:"weekly report",model:"large-model",prompt_hash:"hash-f",prompt_tokens:4000,output_tokens:1500,status:"success"},
+  {id:"call-12",request_id:"req-9",feature:"weekly report",model:"small-model",prompt_hash:"hash-g",prompt_tokens:2000,output_tokens:800,status:"success"}
+];
+
+function cost(row) {
+  const p = PRICES[row.model];
+  return row.prompt_tokens / 1000 * p.input + row.output_tokens / 1000 * p.output;
+}
+
+function scan(limit) {
+  const findings = [];
+  const seen = {};
+  for (const row of ROWS) {
+    const key = row.prompt_hash + "|" + row.model;
+    if (row.status === "success" && seen[key]) {
+      findings.push({kind:"Duplicate call", feature:row.feature,
+        detail:"same prompt as " + seen[key] + " sent again",
+        wasted:cost(row), fix:"cache the first answer"});
+    } else if (row.status === "success") {
+      seen[key] = row.id;
+    }
+  }
+  const byReq = {};
+  for (const row of ROWS) (byReq[row.request_id] = byReq[row.request_id] || []).push(row);
+  for (const id in byReq) {
+    const failed = byReq[id].filter(r => r.status === "error");
+    if (failed.length >= 3) {
+      findings.push({kind:"Retry loop", feature:byReq[id][0].feature,
+        detail:"request " + id + " failed " + failed.length + " times",
+        wasted:failed.slice(1).reduce((s, r) => s + cost(r), 0),
+        fix:"cap retries, wait longer between tries"});
+    }
+  }
+  for (const row of ROWS) {
+    if (row.prompt_tokens > limit) {
+      findings.push({kind:"Oversized prompt", feature:row.feature,
+        detail:row.id + " sent a " + row.prompt_tokens.toLocaleString() + " token prompt",
+        wasted:(row.prompt_tokens - limit) / 1000 * PRICES[row.model].input,
+        fix:"trim old history"});
+    }
+    const total = row.prompt_tokens + row.output_tokens;
+    if (row.model === "large-model" && total <= 600 && row.status === "success") {
+      const small = cost(Object.assign({}, row, {model:"small-model"}));
+      findings.push({kind:"Big model, tiny job", feature:row.feature,
+        detail:row.id + " used the large model for " + total + " tokens",
+        wasted:cost(row) - small, fix:"test the small model first"});
+    }
+  }
+  findings.sort((a, b) => b.wasted - a.wasted);
+  const spend = ROWS.reduce((s, r) => s + cost(r), 0);
+  const leak = Math.min(findings.reduce((s, f) => s + f.wasted, 0), spend);
+  return {spend, leak, findings};
+}
+
+const limitEl = document.getElementById("limit");
+limitEl.addEventListener("input", () => {
+  document.getElementById("limitVal").textContent = Number(limitEl.value).toLocaleString();
+});
+
+document.getElementById("run").addEventListener("click", () => {
+  const r = scan(Number(limitEl.value));
+  let html = '<div class="total">Estimated leak: <span>$' + r.leak.toFixed(2) +
+    '</span> of $' + r.spend.toFixed(2) + ' sample spend</div>' +
+    '<p class="small">12 fictional calls. Estimate only, and one call can ' +
+    'appear in two findings, so the total is capped at the spend.</p>';
+  for (const f of r.findings) {
+    html += '<div class="finding"><b>' + f.kind + '</b> in ' + f.feature +
+      ': ' + f.detail + '. About $' + f.wasted.toFixed(4) +
+      '. Fix to try: ' + f.fix + '.</div>';
+  }
+  document.getElementById("report").innerHTML = html;
+});
+</script>
+</body>
+</html>
